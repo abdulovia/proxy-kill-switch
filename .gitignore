@@ -1,0 +1,10 @@
+# The config and everything a run leaves behind, where a run with its paths
+# inside the checkout would put them: at its root. Tied to the root so that
+# nothing is ignored anywhere else — the fixtures of the tests have a profiles/
+# of their own.
+/config
+/profiles/
+*.log
+*.log.1
+*.drift-*
+.DS_Store

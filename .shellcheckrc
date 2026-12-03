@@ -1,0 +1,6 @@
+# What is left out on purpose:
+#   SC1091  the tests source lib/pks-common.sh by a path computed at run time.
+disable=SC1091
+# The library is next to the commands that source it: shellcheck follows and
+# sees which function is defined where.
+source-path=SCRIPTDIR

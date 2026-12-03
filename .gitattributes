@@ -1,0 +1,8 @@
+* text=auto eol=lf
+bin/* text eol=lf
+libexec/* text eol=lf
+lib/*.sh text eol=lf
+install.sh text eol=lf
+test/*.sh text eol=lf
+test/lib/* text eol=lf
+test/*.bats text eol=lf

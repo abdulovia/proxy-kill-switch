@@ -1,0 +1,23 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[Makefile]
+indent_style = tab
+
+[*.md]
+trim_trailing_whitespace = false
+
+[{bin/*,libexec/*,lib/*.sh,install.sh,test/*.sh,test/lib/*.bash,test/*.bats}]
+indent_size = 2
+# What shfmt reads: the branches of a case sit one level deeper.
+switch_case_indent = true
+
+[test/*.bats]
+shell_variant = bats
