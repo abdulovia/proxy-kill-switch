@@ -1,0 +1,40 @@
+# proxy-kill-switch — copy to ~/.config/proxy-kill-switch/config, then
+# chmod 600 on it. A line is KEY="value": no quotes inside a value, nothing
+# else on the line. Every key is described in docs/configuration.md.
+# The addresses here are documentation addresses: replace them.
+
+# The country the exit address has to be in, two letters.
+COUNTRY="DE"
+# The time zone of the exit: what the protected profile reports to sites.
+TIMEZONE="Europe/Berlin"
+
+# The proxy the protected profile is bound to — a local one, without
+# credentials (Firefox cannot use those): http, socks5 or socks5h. Not https:
+# the profile would talk to the proxy without TLS.
+# Empty: no proxy, and the system's default route has to be a tunnel.
+PROXY="socks5://127.0.0.1:1080"
+
+# The exit address; `pks check --pin` writes it. Empty: every address in
+# COUNTRY passes. Several: separated by spaces.
+EXIT_IP4=""
+
+# Optional: the proxy client's Clash-compatible API, and the hosts whose route
+# through it `pks check` compares (needs jq). Both empty: no route check.
+CLASH_API=""
+CLASH_API_SECRET=""
+ROUTE_HOSTS=""
+
+# Without a proxy: the regular expression the interfaces of the default route
+# have to match. utun is what the VPN clients of macOS create.
+IF_PATTERN="^utun[0-9]+$"
+
+# Optional: the executable of Firefox, when it is not in /Applications. It has
+# to be called firefox — the guard finds the profile's processes by that name.
+FIREFOX_BIN=""
+
+# What sites are offered, comma-separated, and the language of the interface.
+LANGS="en-US, en"
+UI_LANG="en-US"
+
+# 1: `pks check` also looks the exit address up at proxycheck.io.
+IP_REPUTATION="0"
