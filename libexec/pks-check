@@ -1,0 +1,298 @@
+#!/bin/bash
+# pks check — the preflight: is the exit address one the protected profile may
+# use? With PROXY in the config, the proxy's own path is verified, because that
+# is the only way the profile reaches the network. Without PROXY, the system's
+# exit is verified: the route, the addresses, the resolver.
+#
+#   pks check [--country XX] [--quiet] [--pin]
+#
+# Exit status: 0 — fine, 1 — a mismatch, 2 — could not verify, or the arguments
+# or the config are wrong. With --quiet only the problems and the result are
+# printed. --pin writes the verified exit address into EXIT_IP4 of the config.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/pks-common.sh
+. "$ROOT/lib/pks-common.sh"
+
+usage() { echo "usage: proxy-kill-switch check [--country XX] [--quiet] [--pin]"; }
+
+QUIET=0
+PIN=0
+ARG_COUNTRY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --country)
+      if [ $# -lt 2 ]; then
+        usage >&2; exit 2
+      fi
+      ARG_COUNTRY="$2"
+      shift 2
+      ;;
+    --quiet | -q)
+      QUIET=1; shift
+      ;;
+    --pin)
+      PIN=1; shift
+      ;;
+    -h | --help)
+      usage; exit 0
+      ;;
+    *)
+      usage >&2; exit 2
+      ;;
+  esac
+done
+load_config "$ARG_COUNTRY" || die 2 "$CONFIG_ERROR"
+if [ "$QUIET" -eq 0 ]; then warn_config_mode; fi
+
+OK=0
+BAD=0
+WARN=0
+UNK=0
+# verdict STATUS TEXT, STATUS one of OK, BAD, WARN, UNK: counts it, and prints
+# it unless it is OK under --quiet.
+verdict() {
+  if [ "$QUIET" -eq 0 ] || [ "$1" != OK ]; then
+    case "$1" in
+      BAD) printf '  FAIL  %s\n' "$2" ;;
+      WARN) printf '  WARN  %s\n' "$2" ;;
+      UNK) printf '  ??    %s\n' "$2" ;;
+      *) printf '  ok    %s\n' "$2" ;;
+    esac
+  fi
+  case "$1" in
+    OK) OK=$((OK + 1)) ;;
+    BAD) BAD=$((BAD + 1)) ;;
+    WARN) WARN=$((WARN + 1)) ;;
+    *) UNK=$((UNK + 1)) ;;
+  esac
+}
+section() { # $1 — a heading
+  if [ "$QUIET" -eq 0 ]; then printf '\n%s\n' "$1"; fi
+  return 0
+}
+note() { # $1 — a line without a status
+  if [ "$QUIET" -eq 0 ]; then printf '  —     %s\n' "$1"; fi
+  return 0
+}
+all_private() { # $1 — addresses, space-separated; status 0 when every one is private
+  local a
+  for a in $1; do is_private_ip "$a" || return 1; done
+  return 0
+}
+pc_field() { # $1 — a field of proxycheck's answer (PC)
+  printf '%s\n' "$PC" | tr -d '\n' | grep -o "\"$1\": *\"\{0,1\}[^,}\"]*\"\{0,1\}" | head -n 1 | sed -E 's/^"[^"]*": *"?//; s/"$//; s/ *$//'
+}
+
+holder() { # $1 — a host; keeps a CONNECT tunnel to it open through the proxy for three seconds
+  exec 3<>"/dev/tcp/$PROXY_HOST/$PROXY_PORT" 2>/dev/null || exit 0
+  printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' "$1" "$1" >&3
+  sleep 3
+}
+
+# A CONNECT tunnel is opened through the proxy to every host of ROUTE_HOSTS (a
+# tunnel lives while its process does), the routes of all connections are read
+# from the proxy client's API in one request, and the tunnels are closed. No
+# host's route may go direct.
+routed_hosts_check() {
+  if ! command -v jq >/dev/null 2>&1; then
+    note "the route check needs jq (brew install jq)"
+    return 0
+  fi
+  local h p pids="" chain conns bad=0 total=0
+  for h in $ROUTE_HOSTS; do
+    total=$((total + 1))
+    holder "$h" &
+    pids="$pids $!"
+  done
+  sleep 1.2
+  conns="$(api_connections)"
+  for p in $pids; do kill "$p" 2>/dev/null; done
+  wait 2>/dev/null
+  if [ -z "$conns" ]; then
+    verdict BAD "the API at $CLASH_API did not answer — the routes cannot be checked"
+    return 0
+  fi
+  for h in $ROUTE_HOSTS; do
+    chain="$(printf '%s' "$conns" | jq -r --arg h "$h" '
+      [.connections[] | select(.metadata.host == $h)] | first
+      | if . == null then "" else (.chains // []) | join(">") end' 2>/dev/null)"
+    case "$chain" in
+      *direct*)
+        bad=$((bad + 1))
+        verdict BAD "$h leaves by $chain"
+        ;;
+      "")
+        bad=$((bad + 1))
+        verdict BAD "$h: the API shows no connection through the proxy"
+        ;;
+    esac
+  done
+  if [ "$bad" -eq 0 ]; then verdict OK "all $total hosts leave through the proxy"; fi
+  return 0
+}
+
+pin_exit() { # writes the verified exit address into EXIT_IP4 of the config; the address is not printed
+  local tmp
+  tmp="$(mktemp "$DATA_DIR/.config.XXXXXX")" || die 2 "could not create a temporary file next to $CONFIG"
+  if grep -q '^EXIT_IP4=' "$CONFIG"; then
+    awk -v ip="$IP4" '/^EXIT_IP4=/{print "EXIT_IP4=\"" ip "\""; next} {print}' "$CONFIG" >"$tmp"
+  else
+    {
+      cat "$CONFIG"
+      printf '\nEXIT_IP4="%s"\n' "$IP4"
+    } >"$tmp"
+  fi
+  if ! cat "$tmp" >"$CONFIG"; then
+    rm -f "$tmp"
+    die 2 "could not write $CONFIG"
+  fi
+  rm -f "$tmp"
+  chmod 600 "$CONFIG"
+  log "exit address pinned: EXIT_IP4 in $(basename "$CONFIG")"
+}
+
+if [ -n "$PROXY" ]; then VIA="through the proxy"; else VIA="by the system route"; fi
+if [ "$QUIET" -eq 0 ]; then
+  printf 'pks check: country %s, time zone %s, checking %s\n' "$COUNTRY" "$TIMEZONE" "$VIA"
+fi
+
+if [ -n "$PROXY" ]; then
+  section "Proxy"
+  if proxy_alive; then
+    verdict OK "the proxy port accepts connections"
+  else
+    verdict BAD "the proxy is not reachable at $PROXY_HOST:$PROXY_PORT — is the proxy client running?"
+  fi
+else
+  section "Route"
+  IFACES="$(default_ifaces)"
+  if [ -z "$IFACES" ]; then
+    verdict UNK "there is no default route"
+  elif ifaces_are_tunnel "$IFACES"; then
+    verdict OK "the default route goes through a tunnel ($IFACES)"
+  else
+    verdict BAD "the default route goes outside the tunnel ($IFACES) — the exit is not the tunnel's"
+  fi
+fi
+
+IP4=""
+LOC4=""
+IP_CONFIRMED=0
+section "Exit address"
+if line="$(exit4)"; then
+  IP4="${line% *}"
+  LOC4="${line#* }"
+  verdict "$(same "$LOC4" "$COUNTRY")" "Cloudflare: $IP4 ($LOC4)"
+  if ip_b="$(echo_ip)" && [ -n "$ip_b" ]; then
+    if [ "$ip_b" = "$IP4" ]; then
+      IP_CONFIRMED=1
+      verdict OK "ipify: the same address"
+    else
+      verdict BAD "ipify: $ip_b — another address, the traffic leaves by more than one path"
+    fi
+  else
+    verdict UNK "ipify did not answer — the exit address is not confirmed by a second service"
+  fi
+  # Under --pin the address is about to replace the pinned ones, so the old pin is not compared.
+  if [ "$PIN" -eq 0 ] && [ -n "$EXIT_IP4" ]; then
+    if exit_matches_pin "$IP4"; then
+      verdict OK "one of the addresses pinned in the config"
+    else
+      verdict BAD "not one of the addresses pinned in the config"
+    fi
+  fi
+else
+  verdict UNK "Cloudflare did not answer: there is no exit, or it cannot be verified"
+fi
+
+if [ -n "$PROXY" ]; then
+  note "The proxy resolves the names and chooses the address family: this computer's own resolver and route are no part of it"
+  if [ -n "$CLASH_API" ] && [ -n "$ROUTE_HOSTS" ]; then
+    section "Routed hosts"
+    routed_hosts_check
+  fi
+else
+  section "IPv6"
+  if line="$(exit6)"; then
+    ip6="${line% *}"
+    loc6="${line#* }"
+    verdict "$(same "$loc6" "$COUNTRY")" "Cloudflare: $ip6 ($loc6)$([ "$loc6" = "$COUNTRY" ] || printf ' — IPv6 goes outside the tunnel')"
+  else
+    verdict OK "no IPv6 exit"
+  fi
+
+  section "DNS"
+  RESOLVERS="$(system_resolvers)"
+  if r_ip="$(resolver_ip)" && [ -n "$r_ip" ]; then
+    if is_private_ip "$r_ip"; then
+      verdict WARN "name servers see the resolver $r_ip — a private address, its country cannot be told"
+    elif r_loc="$(ip_country "$r_ip")" && [ "${#r_loc}" -eq 2 ]; then
+      if [ "$r_loc" = "$COUNTRY" ]; then
+        verdict OK "name servers see the resolver $r_ip ($r_loc)"
+      elif is_anycast_dns "$r_ip"; then
+        verdict WARN "the resolver $r_ip is public, its node is in $r_loc, not in $COUNTRY"
+      else
+        verdict BAD "name servers see the resolver $r_ip ($r_loc) — DNS leaves outside the tunnel"
+      fi
+    else
+      verdict UNK "the country of the resolver $r_ip could not be told"
+    fi
+  elif all_private "$RESOLVERS"; then
+    verdict BAD "DNS is set by the local router ($RESOLVERS) — the queries go to the provider, outside the tunnel"
+  elif [ -n "$RESOLVERS" ]; then
+    verdict UNK "could not tell which resolver name servers see this computer ask from ($RESOLVER_PROBE)"
+  else
+    verdict UNK "the system has no resolvers set"
+  fi
+fi
+
+section "Time zone"
+sys_tz="$(system_tz)"
+if [ "$sys_tz" = "$TIMEZONE" ]; then
+  verdict OK "system: $sys_tz"
+else
+  verdict WARN "the system is in $sys_tz, the exit in $TIMEZONE — the protected profile overrides it for its own window"
+fi
+
+if [ "$IP_REPUTATION" -eq 1 ]; then
+  section "Address reputation"
+  if [ -z "$IP4" ]; then
+    note "no exit address to look up"
+  elif PC="$(fetch any "$REPUTATION_URL/$IP4?vpn=1&risk=1")" && [ "$(pc_field status)" = ok ]; then
+    pc_iso="$(pc_field isocode)"
+    pc_type="$(pc_field type)"
+    if [ "$pc_iso" = "$COUNTRY" ]; then
+      verdict OK "proxycheck.io: country $pc_iso, type $pc_type, risk $(pc_field risk)"
+    else
+      verdict WARN "proxycheck.io: country $pc_iso, not $COUNTRY (another geolocation database); type $pc_type, risk $(pc_field risk)"
+    fi
+    case "$pc_type" in
+      Corporate* | Datacenter* | Hosting*) verdict WARN "a hosting address — some services treat such addresses differently" ;;
+    esac
+    if [ "$(pc_field proxy)" = yes ]; then verdict WARN "the address is on proxy and VPN lists — some services treat such addresses differently"; fi
+  else
+    note "proxycheck.io did not answer (without a key: 100 requests a day) — the address is not rated"
+  fi
+fi
+
+if [ "$PIN" -eq 1 ]; then
+  if [ "$BAD" -eq 0 ] && [ "$IP_CONFIRMED" -eq 1 ]; then
+    pin_exit
+  else
+    note "not pinned: the exit address has to be verified first — the right country, two services agreeing, no mismatch"
+  fi
+fi
+
+if [ "$BAD" -gt 0 ]; then
+  RESULT="MISMATCH — do not use the protected profile from this exit"
+  RC=1
+elif [ "$UNK" -gt 0 ]; then
+  RESULT="UNVERIFIED — the exit is not confirmed"
+  RC=2
+else
+  RESULT="fine"
+  RC=0
+fi
+printf '\nResult: %s (%d errors, %d warnings, %d unverified)\n' "$RESULT" "$BAD" "$WARN" "$UNK"
+exit "$RC"
