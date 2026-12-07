@@ -1,0 +1,255 @@
+#!/bin/bash
+# pks browser — a Firefox of its own, with a profile of its own, for the sites
+# that must never see this computer's address. It starts only when `pks check`
+# passes. The proxy, the time zone and the languages of the profile are the
+# exit's, not the system's.
+#
+#   pks browser [url…]            the urls open in the protected profile: in the window that is open, or a new one
+#   pks browser install-handler   a URL handler that leads http(s) links into the profile
+#   pks browser remove-handler    removes the handler
+#
+# WebRTC is not switched off in the profile; it is set to proxy-only (user.js
+# below): behind a proxy, Firefox opens no UDP socket for ICE, so STUN does not
+# leave outside the proxy with this computer's own address. The guard compares
+# the prefs.js of a running profile with these lines, and closes it when they
+# are gone.
+#
+# Languages: LANGS (what sites are offered) and UI_LANG (the interface) in the
+# config; without them en-US, en and en-US.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/pks-common.sh
+. "$ROOT/lib/pks-common.sh"
+
+# PKS_LSREGISTER is for the tests: registration is the one step that would reach the whole machine.
+LSREGISTER="${PKS_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+HANDLER_PLIST=""
+
+usage() {
+  echo "usage: proxy-kill-switch browser [url…] | install-handler | remove-handler"
+}
+
+firefox_bin() { # the path of the Firefox executable; status 1 when there is none
+  local c
+  for c in "${FIREFOX_BIN:-}" \
+    "/Applications/Firefox.app/Contents/MacOS/firefox" \
+    "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox" \
+    "$HOME/Applications/Firefox.app/Contents/MacOS/firefox"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+      printf '%s' "$c"; return 0
+    fi
+  done
+  return 1
+}
+
+# Firefox reads user.js at every start and lets it undo whatever was changed in
+# about:config, so the file is written anew at every start.
+write_userjs() { # $1 — the profile directory
+  local f="$1/user.js" tmp
+  # The values go into the preferences inside quotes: language codes only.
+  case "$LANGS$UI_LANG" in
+    *[!a-zA-Z0-9,\ _-]*) die 2 "LANGS and UI_LANG in the config: language codes only — letters, digits, hyphen and underscore" ;;
+  esac
+  if ! { mkdir -p "$1" && chmod 700 "$1"; }; then die 2 "could not create the profile directory $1"; fi
+  tmp="$(mktemp "$1/.user.js.XXXXXX")" || die 2 "could not write the profile's preferences"
+  {
+    cat <<'EOF'
+// Preferences of the protected profile. Written by `pks browser` at every
+// start: what is changed here does not stay.
+
+// WebRTC is on, and behind a proxy works only through it: Firefox opens no UDP
+// socket for ICE, so STUN does not leave outside the proxy with this computer's
+// own address, and a page gets no candidate. Switching WebRTC off altogether is
+// not done: a page that needs RTCPeerConnection would find none.
+user_pref("media.peerconnection.ice.proxy_only_if_behind_proxy", true);
+user_pref("media.peerconnection.ice.default_address_only", true);
+user_pref("media.peerconnection.ice.no_host", true);
+
+// Sites are not told where this computer is.
+user_pref("geo.enabled", false);
+EOF
+    proxy_prefs
+    cat <<'EOF'
+// Names are resolved on the path the profile is bound to, not by a service
+// Firefox picks; the network checks of the browser are off.
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.prefetch-next", false);
+user_pref("network.trr.mode", 5);
+user_pref("doh-rollout.enabled", false);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+EOF
+    printf '// Languages offered to sites and the language of the interface: the config, or en-US.\n'
+    printf 'user_pref("intl.accept_languages", "%s");\n' "$LANGS"
+    printf 'user_pref("intl.locale.requested", "%s");\n' "$UI_LANG"
+    printf 'user_pref("browser.search.region", "%s");\n' "$COUNTRY"
+    cat <<'EOF'
+// No welcome tabs, no new-tab feed, no suggestions with advertising, no telemetry.
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("startup.homepage_welcome_url", "");
+user_pref("startup.homepage_override_url", "");
+user_pref("browser.startup.page", 1);
+user_pref("browser.startup.homepage", "about:blank");
+user_pref("browser.newtabpage.enabled", false);
+user_pref("browser.urlbar.quicksuggest.enabled", false);
+user_pref("browser.urlbar.merino.enabled", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+EOF
+  } >"$tmp"
+  if ! { chmod 600 "$tmp" && mv -f "$tmp" "$f"; }; then
+    rm -f "$tmp"
+    die 2 "could not update $f"
+  fi
+}
+
+handler_plist() { # $1 — the handler, $2 — the icon of Firefox, when there is one; status 1 when a step fails
+  local pb_icon="$2"
+  pb() { /usr/libexec/PlistBuddy -c "$1" "$HANDLER_PLIST"; }
+  pb_set() { # $1 — key, $2 — type, $3 — value: sets the key, or adds it when osacompile left none
+    if pb "Print :$1" >/dev/null 2>&1; then pb "Set :$1 $3"; else pb "Add :$1 $2 $3"; fi
+  }
+  pb_set CFBundleIdentifier string "$BROWSER_ID" &&
+    pb_set CFBundleName string "$HANDLER_NAME" &&
+    pb_set LSUIElement bool true &&
+    { [ -z "$pb_icon" ] || pb_set CFBundleIconFile string app; } &&
+    pb "Add :CFBundleURLTypes array" &&
+    pb "Add :CFBundleURLTypes:0 dict" &&
+    pb "Add :CFBundleURLTypes:0:CFBundleURLName string '$HANDLER_NAME'" &&
+    pb "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" &&
+    pb "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string http" &&
+    pb "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string https"
+}
+
+# An application that signs in through the system browser opens its link in the
+# default browser. This handler is made the default browser for the time of
+# such a sign-in, and hands every link to the protected profile.
+install_handler() {
+  local app="$HOME/Applications/$HANDLER_NAME.app" launcher src icon err
+  load_config "" || die 2 "$CONFIG_ERROR"
+  FF_BIN="$(firefox_bin)" || die 2 "Firefox was not found — set FIREFOX_BIN in $CONFIG to its executable"
+  launcher="$(installed_command | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  # osacompile writes into the directory; it does not make it.
+  mkdir -p "$(dirname "$app")" || die 2 "could not create $(dirname "$app")"
+  HANDLER_PLIST="$app/Contents/Info.plist"
+  rm -rf "$app"
+  src="$(mktemp -d)" || die 2 "could not create a temporary directory"
+  cat >"$src/main.applescript" <<EOF
+-- $HANDLER_NAME: hands every link to the protected Firefox profile.
+on open location tURL
+	profile_open(tURL)
+end open location
+
+on open tItems
+	repeat with tItem in tItems
+		profile_open(POSIX path of (tItem as alias))
+	end repeat
+end open
+
+on run
+	profile_open("")
+end run
+
+on profile_open(tURL)
+	set tCmd to quoted form of "$launcher" & " browser"
+	if tURL is not "" then set tCmd to tCmd & " " & quoted form of tURL
+	try
+		do shell script tCmd & " >/dev/null 2>&1 &"
+	end try
+end profile_open
+EOF
+  if ! osacompile -o "$app" "$src/main.applescript"; then
+    rm -rf "$src" "$app"
+    die 1 "could not build the handler (osacompile)"
+  fi
+  rm -rf "$src"
+  icon="$(dirname "$FF_BIN")/../Resources/firefox.icns"
+  if [ -f "$icon" ]; then
+    if ! cp "$icon" "$app/Contents/Resources/app.icns"; then
+      rm -rf "$app"
+      die 1 "could not copy the icon of Firefox"
+    fi
+  else
+    icon=""
+  fi
+  if ! handler_plist "$app" "$icon"; then
+    rm -rf "$app"
+    die 1 "could not describe the handler (PlistBuddy)"
+  fi
+  # codesign says "replacing existing signature" on success: only a failure is shown.
+  if ! err="$(codesign --force --deep --sign - "$app" 2>&1 >/dev/null)"; then
+    rm -rf "$app"
+    die 1 "could not sign the handler (codesign): $err"
+  fi
+  if ! "$LSREGISTER" -f "$app" >/dev/null 2>&1; then
+    echo "note: the handler was not registered with LaunchServices; it appears after the next login"
+  fi
+  echo "URL handler created: $app"
+  echo "While links have to open in the protected profile: System Settings → Desktop & Dock → Default web browser → $HANDLER_NAME."
+  echo "Put the old browser back afterwards."
+}
+
+remove_handler() {
+  local app="$HOME/Applications/$HANDLER_NAME.app"
+  if [ ! -d "$app" ]; then
+    echo "there is no handler at $app"
+    return 0
+  fi
+  rm -rf "$app"
+  "$LSREGISTER" -u "$app" >/dev/null 2>&1
+  echo "URL handler removed: $app"
+}
+
+case "${1:-}" in
+  install-handler)
+    install_handler; exit $?
+    ;;
+  remove-handler)
+    remove_handler; exit $?
+    ;;
+  -h | --help)
+    usage; exit 0
+    ;;
+esac
+
+load_config "" || die 2 "$CONFIG_ERROR"
+FF_BIN="$(firefox_bin)" || die 2 "Firefox was not found — set FIREFOX_BIN in $CONFIG to its executable"
+if [ -n "$PROXY_USER" ]; then
+  die 2 "PROXY carries credentials, and Firefox cannot use them: point PROXY at a local proxy that needs none"
+fi
+warn_config_mode
+
+# A profile with a signed-in session stays outside the checkout.
+PROFILE="$PROFILE_DIR/firefox-$COUNTRY"
+write_userjs "$PROFILE"
+
+# Firefox's child processes can outlive the main one (a crash, a kill from
+# above) and keep the profile's lock: then Firefox refuses to start. The
+# orphans — profile processes without a main one — are removed.
+if ! profile_browser_running; then
+  orphans="$(profile_browser_pids)"
+  if [ -n "$orphans" ]; then
+    log "removing orphaned processes of the profile (pid $orphans)"
+    kill_pids "$orphans"
+  fi
+fi
+
+# What the check has to say goes to stderr: stdout belongs to Firefox.
+if ! "$ROOT/libexec/pks-check" --quiet >&2; then
+  notify "proxy-kill-switch: the profile was not opened" "the exit is not confirmed — run pks check"
+  die 1 "the exit is not confirmed — make 'pks check' pass first"
+fi
+
+# To a running Firefox, Firefox itself forwards the new addresses — a link from
+# another application opens in the window with the profile's session. A new
+# instance starts with --new-instance: the start cannot be forwarded to a
+# foreign instance instead.
+if profile_browser_running; then
+  set -- --profile "$PROFILE" "$@"
+else
+  set -- --new-instance --profile "$PROFILE" "$@"
+fi
+exec env TZ="$TIMEZONE" "$FF_BIN" "$@"
