@@ -1,0 +1,373 @@
+#!/bin/bash
+# pks guard — the kill switch. A launchd agent (or a run in the foreground) that
+# watches the exit address and the protected Firefox profile: when the exit
+# stops being the allowed one, the profile is closed. Without an exit nothing is
+# closed: there is nothing to leak.
+#
+#   pks guard run [--once] [--dry-run] [--country XX]   watch; --once — one round
+#   pks guard status                                    what the guard sees now
+#   pks guard install | uninstall                       the launchd agent
+#
+# With PROXY in the config everything of the profile goes through that proxy,
+# and its port is checked locally every round. Without PROXY the default route
+# has to be a tunnel. The config is read again whenever its file changes; one
+# that has become unreadable closes the profile.
+# Periods: PKS_FAST (seconds, the local checks; 2), PKS_SLOW (seconds, the exit
+# address; 30), PKS_TIMEOUT (seconds, one request; 8).
+# Log: ~/Library/Logs/proxy-kill-switch/guard.log, one older copy kept.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/pks-common.sh
+. "$ROOT/lib/pks-common.sh"
+
+LABEL="$PKS_ID.guard"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG_MAX=1048576 # bytes; the older copy is kept as guard.log.1
+FAST="${PKS_FAST:-2}"
+SLOW="${PKS_SLOW:-30}"
+RETRY=5 # seconds between rounds while there is no exit
+DRY_RUN=0
+ONCE=0
+STATE="init"
+PREV="init"
+PREV_KIND=""
+LEAK_KIND="" # profile — the profile's proxy settings were changed; exit — the wrong exit address
+REASON=""
+EXIT_IP=""
+EXIT_LOC=""
+LAST_IFACES=""
+PROBED=0
+INCIDENT=""
+VIA=""
+
+usage() {
+  echo "usage: proxy-kill-switch guard run [--once] [--dry-run] [--country XX] | status | install | uninstall"
+}
+
+# --country goes with every command and wins over the config: handy for single runs and checks.
+ARG_COUNTRY=""
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --country)
+      if [ $# -lt 2 ]; then
+        usage >&2; exit 2
+      fi
+      ARG_COUNTRY="$2"
+      shift 2
+      ;;
+    *)
+      ARGS+=("$1"); shift
+      ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+
+probe() { # the expensive measurement: the country of the exit address, by Cloudflare
+  PROBED=1
+  local line
+  if ! line="$(exit4)"; then
+    STATE=offline
+    REASON="the exit does not answer"
+    return 0
+  fi
+  EXIT_IP="${line% *}"
+  EXIT_LOC="${line#* }"
+  if [ "$EXIT_LOC" != "$COUNTRY" ]; then
+    STATE=leak
+    LEAK_KIND="exit"
+    REASON="the exit is in $EXIT_LOC ($EXIT_IP)"
+    return 0
+  fi
+  if ! exit_matches_pin "$EXIT_IP"; then
+    STATE=leak
+    LEAK_KIND="exit"
+    REASON="the exit address $EXIT_IP is not one of those pinned in the config"
+    return 0
+  fi
+  STATE=ok
+  LEAK_KIND=""
+  REASON="exit $EXIT_IP ($EXIT_LOC)"
+  return 0
+}
+
+# One round. The local checks (the proxy port, the profile's preferences) come
+# every round: they are cheap. The exit address only when its period is over, or
+# when there was no measurement before.
+measure() { # $1 — seconds since the last expensive measurement
+  local limit="$SLOW" ifaces
+  if [ -n "$PROXY" ]; then
+    if ! proxy_alive; then
+      STATE=offline
+      REASON="the proxy is not reachable"
+      return 0
+    fi
+    # What Firefox has written into the profile is compared with the critical
+    # lines: without them the profile connects from this computer's own address.
+    # Compared only while the profile runs.
+    if profile_browser_running && prefs_drift; then
+      STATE=leak
+      LEAK_KIND="profile"
+      REASON="the profile's proxy, or its WebRTC proxy-only mode, is switched off"
+      return 0
+    fi
+    # The round after a profile leak measures the exit at once, not by the timer.
+    if [ "$LEAK_KIND" = profile ]; then
+      probe
+      return 0
+    fi
+  else
+    ifaces="$(default_ifaces)"
+    if [ -z "$ifaces" ]; then
+      STATE=offline
+      REASON="there is no default route"
+      return 0
+    fi
+    if ! ifaces_are_tunnel "$ifaces"; then
+      STATE=leak
+      LEAK_KIND="exit"
+      REASON="the route goes outside the tunnel ($ifaces)"
+      return 0
+    fi
+    if [ "$ifaces" != "$LAST_IFACES" ]; then
+      probe
+      LAST_IFACES="$ifaces"
+      return 0
+    fi
+  fi
+  if [ "$STATE" = offline ]; then limit="$RETRY"; fi
+  if [ "$1" -lt "$limit" ]; then return 0; fi
+  probe
+  return 0
+}
+
+kill_group() { # $1 — name of a group of processes, $2 — PIDs, space-separated
+  local pids="$2"
+  [ -n "$pids" ] || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    case " $INCIDENT " in
+      *" $1 "*) return 0 ;;
+    esac
+    INCIDENT="$INCIDENT $1"
+    log "dry-run: would close $1 (pid $pids) — $REASON"
+    return 0
+  fi
+  log "closing $1 (pid $pids) — $REASON"
+  kill_pids "$pids"
+  return 0
+}
+
+enforce() { # what a leak closes: the profile; with a changed profile also its prefs.js
+  kill_group "the protected profile" "$(profile_browser_pids)"
+  if [ "$LEAK_KIND" = profile ] && [ "$DRY_RUN" -eq 0 ]; then
+    # Firefox would read a changed prefs.js at the next start: it is moved aside.
+    local f
+    for f in "$PROFILE_DIR"/firefox-*/prefs.js; do
+      if [ -f "$f" ]; then mv -f "$f" "$f.drift-$(date +%Y%m%d-%H%M%S)"; fi
+    done
+  fi
+  return 0
+}
+
+on_state() { # the round's STATE: to the log, a notification when it changed, the kill switch on a leak
+  if [ "$STATE" != "$PREV" ] || [ "$LEAK_KIND" != "$PREV_KIND" ]; then
+    log "state: $PREV → $STATE — $REASON"
+    notify "proxy-kill-switch: $STATE" "$REASON"
+    PREV="$STATE"
+    PREV_KIND="$LEAK_KIND"
+    INCIDENT=""
+  fi
+  if [ "$STATE" = leak ]; then enforce; fi
+  return 0
+}
+
+set_via() { # what stands between this computer and the exit
+  if [ -n "$PROXY" ]; then VIA="via proxy $(masked_proxy)"; else VIA="by the system route"; fi
+  return 0
+}
+
+config_stamp() { # when the config was last written, and how big it is
+  stat -f '%m %z' "$CONFIG" 2>/dev/null || printf 'gone\n'
+  return 0
+}
+
+rotate_log() { # the log is written through launchd's descriptor: copied, then truncated in place
+  local size
+  [ -f "$LOG_FILE" ] || return 0
+  size="$(stat -f %z "$LOG_FILE" 2>/dev/null)" || return 0
+  if [ "$size" -gt "$LOG_MAX" ]; then
+    cp -p "$LOG_FILE" "$LOG_FILE.1" && : >"$LOG_FILE"
+  fi
+  return 0
+}
+
+run_loop() {
+  local last_probe=0 now stamp
+  stamp="$(config_stamp)"
+  log "start: country $COUNTRY, $VIA, dry-run=$DRY_RUN"
+  while :; do
+    now=$(date +%s)
+    if [ "$(config_stamp)" != "$stamp" ]; then
+      stamp="$(config_stamp)"
+      if load_config "$ARG_COUNTRY"; then
+        set_via
+        log "config read again: country $COUNTRY, $VIA"
+        # The country or the pinned addresses may have changed with it: the exit
+        # is measured in this round, not when the period is over.
+        last_probe=0
+      else
+        # A config that cannot be read names no exit the profile may use: the
+        # profile is closed, and the guard keeps trying.
+        log "config unreadable: $CONFIG_ERROR"
+        if profile_browser_running; then
+          REASON="the config cannot be read"
+          kill_group "the protected profile" "$(profile_browser_pids)"
+        fi
+        STATE=offline
+        LEAK_KIND=""
+        REASON="config unreadable"
+        on_state
+        if [ "$ONCE" -eq 1 ]; then break; fi
+        sleep "$RETRY"
+        continue
+      fi
+    fi
+    rotate_log
+    PROBED=0
+    measure "$((now - last_probe))"
+    if [ "$PROBED" -eq 1 ]; then last_probe=$now; fi
+    on_state
+    if [ "$ONCE" -eq 1 ]; then break; fi
+    sleep "$FAST"
+  done
+  return 0
+}
+
+status() {
+  load_config "$ARG_COUNTRY" || die 2 "$CONFIG_ERROR"
+  warn_config_mode
+  local alive pids browser_id ifaces
+  printf 'Config:       country %s, time zone %s\n' "$COUNTRY" "$TIMEZONE"
+  if [ -n "$PROXY" ]; then
+    if proxy_alive; then alive="reachable"; else alive="NOT REACHABLE"; fi
+    printf 'Proxy:        %s (%s)\n' "$(masked_proxy)" "$alive"
+  else
+    ifaces="$(default_ifaces)"
+    if [ -z "$ifaces" ]; then
+      echo "Route:        there is no default route"
+    elif ifaces_are_tunnel "$ifaces"; then
+      printf 'Route:        %s — through the tunnel\n' "$ifaces"
+    else
+      printf 'Route:        %s — OUTSIDE THE TUNNEL\n' "$ifaces"
+    fi
+  fi
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "launchd:      the agent is loaded"
+  else
+    echo "launchd:      the agent is not loaded"
+  fi
+  # The exit address as it is now. With the proxy's port closed, or no default
+  # route, nothing is asked of the network: there is no path to ask by.
+  PROBED=0
+  measure 0
+  if [ "$PROBED" -eq 0 ] && [ "$STATE" != offline ]; then probe; fi
+  printf 'Exit:         %s — %s\n' "$STATE" "$REASON"
+  pids="$(profile_browser_pids)"
+  if [ -n "$pids" ]; then
+    echo "Profile:      running (pid $pids)"
+  else
+    echo "Profile:      not running"
+  fi
+  if profile_browser_running; then
+    if prefs_drift; then
+      echo "Preferences:  CHANGED — the proxy or the WebRTC proxy-only mode is gone (the guard closes the profile)"
+    else
+      echo "Preferences:  the proxy and the WebRTC proxy-only mode are in place"
+    fi
+  fi
+  # An application that signs in through the system browser opens its link in
+  # the default one: for the link to land in the protected profile, the default
+  # browser has to be the handler.
+  browser_id="$(default_browser_id)"
+  if [ "$browser_id" = "$BROWSER_ID" ]; then
+    echo "Browser:      the default is $HANDLER_NAME — links open in the protected profile"
+  else
+    echo "Browser:      the default is $(bundle_display_name "${browser_id:-an unknown browser}") — links open there, not in the protected profile"
+  fi
+  if [ -f "$LOG_FILE" ]; then
+    echo "Log:"
+    tail -n 5 "$LOG_FILE" | sed 's/^/  /'
+  fi
+  return 0
+}
+
+install_agent() {
+  load_config "$ARG_COUNTRY" || die 2 "$CONFIG_ERROR"
+  warn_config_mode
+  local command
+  command="$(installed_command | sed 's/&/\&amp;/g; s/</\&lt;/g')"
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG_FILE")" || die 1 "could not create $(dirname "$PLIST")"
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$command</string>
+    <string>guard</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$LOG_FILE</string>
+  <key>StandardErrorPath</key><string>$LOG_FILE</string>
+</dict>
+</plist>
+EOF
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || die 1 "could not load $PLIST"
+  log "agent $LABEL installed and started; log: $LOG_FILE"
+  status
+}
+
+uninstall_agent() {
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$PLIST"
+  log "agent $LABEL removed; the profile stays in $PROFILE_DIR"
+}
+
+case "${1:-}" in
+  run)
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --once)
+          ONCE=1; shift
+          ;;
+        --dry-run)
+          DRY_RUN=1; shift
+          ;;
+        *)
+          usage >&2; exit 2
+          ;;
+      esac
+    done
+    load_config "$ARG_COUNTRY" || die 2 "$CONFIG_ERROR"
+    set_via
+    run_loop
+    ;;
+  status) status ;;
+  install) install_agent ;;
+  uninstall) uninstall_agent ;;
+  -h | --help)
+    usage; exit 0
+    ;;
+  *)
+    usage >&2; exit 2
+    ;;
+esac
