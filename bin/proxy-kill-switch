@@ -1,0 +1,56 @@
+#!/bin/bash
+# proxy-kill-switch — a fail-closed kill switch for a proxy on macOS, in the
+# bash the system ships with. Firefox gets a profile of its own that starts only
+# when the exit address is verified, and is closed the moment it changes.
+#
+#   proxy-kill-switch check [--country XX] [--quiet] [--pin]   is the exit the one that is allowed
+#   proxy-kill-switch browser [url…]                           Firefox in the protected profile
+#   proxy-kill-switch guard run|status|install|uninstall       the kill switch
+#   proxy-kill-switch version | help
+#
+# The config: ~/.config/proxy-kill-switch/config, from config.example.
+set -u
+# The command is usually a link (install.sh): where the link leads is the checkout.
+self="$0"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+# shellcheck source=../lib/pks-common.sh
+. "$ROOT/lib/pks-common.sh"
+
+usage() {
+  cat <<EOF
+usage: proxy-kill-switch COMMAND
+  check [--country XX] [--quiet] [--pin]   is the exit the one that is allowed
+  browser [url…]                           Firefox in the protected profile
+  guard run|status|install|uninstall       the kill switch
+  version | help
+
+config: $CONFIG — from config.example; docs: $ROOT/docs
+EOF
+}
+
+case "${1:-}" in
+  check | browser | guard)
+    cmd="$1"
+    shift
+    exec "$ROOT/libexec/pks-$cmd" "$@"
+    ;;
+  version | -V | --version)
+    echo "$PKS_NAME $PKS_VERSION"
+    exit 0
+    ;;
+  help | -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    if [ $# -eq 0 ]; then usage; else usage >&2; fi
+    exit 2
+    ;;
+esac
