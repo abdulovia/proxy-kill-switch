@@ -1,0 +1,7 @@
+# What gitleaks looks for: its rules for keys, tokens and passwords, over the
+# whole history. Addresses, home paths and the rest of what must not be in
+# here are the public audit's part (test/audit-public.sh).
+title = "proxy-kill-switch"
+
+[extend]
+useDefault = true

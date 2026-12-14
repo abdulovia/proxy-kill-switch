@@ -1,0 +1,55 @@
+# What runs on every push and pull request; weekly, everything once more. The
+# actions are pinned by commit; Dependabot keeps them current
+# (.github/dependabot.yml).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1' # Mondays, 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The lint runs on Linux: nothing in it needs macOS, and the runner is the
+  # cheaper one.
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: mfinelli/setup-shfmt@a25fda4c1fe115aec0f85e04126610841bc3141d # v4.0.1
+      - name: shellcheck, shfmt, the executable bits, the public audit
+        run: test/lint.sh
+
+  # The tests use the tools of macOS: launchctl, ps, lsof, the nc of the system.
+  test:
+    name: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: the tests, against the bash macOS ships with
+        run: |
+          brew install bats-core jq
+          bats test
+
+  # Keys and tokens: on a push, in what was pushed; on the schedule and by
+  # hand, over the whole history. Besides the audit of the lint.
+  secrets:
+    name: secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

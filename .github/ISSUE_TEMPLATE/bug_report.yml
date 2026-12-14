@@ -1,0 +1,51 @@
+name: Bug report
+description: Something does not do what the README says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste here your real address, your config or your profile. Replace addresses the way the documentation does.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release, or what `proxy-kill-switch version` prints.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: The macOS version, and the Firefox version.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: The mode
+      options:
+        - A proxy (PROXY set)
+        - A tunnel (no proxy)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command, and what it printed. What `proxy-kill-switch check` and `proxy-kill-switch guard status` print helps, addresses replaced.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce it
+      description: The steps, from a fresh start.
+    validations:
+      required: true
