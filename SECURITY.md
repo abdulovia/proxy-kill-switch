@@ -20,7 +20,7 @@ What helps most: the version (`proxy-kill-switch version`), the macOS version, t
 - Any way for the protected profile to reach the network from an address other than the verified one: a path around the proxy, a fallback when it is down, a change of exit the guard does not notice.
 - `browser` starting the profile without a verified exit.
 - The guard leaving the profile open on a leak, or stopping without saying so.
-- A credential of the proxy reaching a log, a status output, or the profile.
+- A credential of the proxy reaching a log, a status output, a command line, or the profile.
 - A line of the config that is executed instead of read.
 
 ## What is out of scope

@@ -1,5 +1,11 @@
 # proxy-kill-switch
 
+[![ci](https://github.com/abdulovia/proxy-kill-switch/actions/workflows/ci.yml/badge.svg)](https://github.com/abdulovia/proxy-kill-switch/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/abdulovia/proxy-kill-switch)](https://github.com/abdulovia/proxy-kill-switch/releases)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+English | [Русский](README.ru.md)
+
 A fail-closed kill switch for a proxy on macOS. Firefox gets a profile of its own that starts only when the exit address is verified — the right country, the pinned address — and is closed the moment the exit changes. Plain bash, no dependencies.
 
 A browser with a proxy configured is not fail-closed by itself. It starts whether or not the proxy is up. WebRTC can offer the computer's own address by STUN, outside the proxy. And a proxy chain can fall back to another exit without anything on screen changing. This tool makes the wrong exit something you cannot miss: nothing protected starts without a verified exit, and a background guard closes it when the exit stops matching.
@@ -10,7 +16,7 @@ A browser with a proxy configured is not fail-closed by itself. It starts whethe
 |---|---|
 | `proxy-kill-switch check` | Verifies the exit: the proxy port, the exit address by two independent services, the country, the pinned address. Without a proxy also the default route, IPv6 and the resolver. |
 | `proxy-kill-switch browser` | Firefox in a profile of its own, bound to the proxy, WebRTC set to proxy-only. Starts only when `check` passes. |
-| `proxy-kill-switch guard` | A launchd agent: the local checks every 2 seconds, the exit address every 30. Closes the profile on a leak. `--dry-run` watches without closing. |
+| `proxy-kill-switch guard install` | Loads a launchd agent: the local checks every 2 seconds, the exit address every 30. Closes the profile on a leak. `guard status` shows what it sees; `guard run --dry-run` is one round that closes nothing. |
 
 ```
 $ proxy-kill-switch check
@@ -45,7 +51,9 @@ Details: [docs/how-it-works.md](docs/how-it-works.md). What the guard sees and d
 
 ## Requirements
 
-macOS, with the bash 3.2 it ships with, `curl` and [Firefox](https://www.mozilla.org/firefox/). `jq` only for the optional route check. Written for the system's own tools: nothing else is installed.
+macOS with its command line tools (they bring `git` and `make`), the bash 3.2 it ships with, `curl` and [Firefox](https://www.mozilla.org/firefox/). `jq` only for the optional route check. Written for the system's own tools: nothing else is installed.
+
+Its test suite runs on macOS 15 and 26 with Apple silicon. Intel Macs and older systems are untested.
 
 ## Install
 
@@ -55,7 +63,7 @@ cd proxy-kill-switch
 make install
 ```
 
-`make install` puts a link in `~/.local/bin`. `make install-short` adds `pks` as a short name. Nothing is copied: the checkout stays where it is, and `make uninstall` takes the links back.
+`make install` puts a link in `~/.local/bin`. `make install-short` adds `pks` as a short name. Nothing is copied: the checkout stays where it is, and `make uninstall` takes the links back. Without `make`, `./install.sh` does the same.
 
 ## Quick start
 
@@ -96,6 +104,12 @@ make install
 
 The profile is new and separate from the Firefox you browse with: no history, no cookies, no extensions, no session to restore.
 
+A message you do not know, or something that stays closed: [docs/troubleshooting.md](docs/troubleshooting.md).
+
+## Opening links in the protected profile
+
+Some applications open a sign-in link in the system's default browser. `proxy-kill-switch browser install-handler` builds a small browser that hands every `http` and `https` link to the protected profile; make it the default browser for the time of such a sign-in, and put your own browser back afterwards. `browser remove-handler` removes it. Details: [docs/how-it-works.md](docs/how-it-works.md).
+
 ## Configuration
 
 A line of the config is `KEY="value"`; the file is read, never sourced. Every key: [docs/configuration.md](docs/configuration.md).
@@ -105,12 +119,24 @@ A line of the config is `KEY="value"`; the file is read, never sourced. Every ke
 | `COUNTRY`, `TIMEZONE` | Required. The country of the exit, two letters; its zone, as under `/usr/share/zoneinfo`. |
 | `PROXY` | The proxy the profile is bound to: `http`, `socks5` or `socks5h`, without credentials. Empty: no proxy. |
 | `EXIT_IP4` | The pinned exit address, as `check --pin` writes it. Empty: every address in `COUNTRY` passes. |
+| `IF_PATTERN` | Without a proxy: the interfaces the default route has to match. `utun` by default, what the VPN clients of macOS create. |
 | `IP_REPUTATION` | `1` to have `check` look the address up at proxycheck.io: hosting, proxy and VPN lists. Off by default. |
-| `CLASH_API`, `ROUTE_HOSTS` | Optional: the proxy client's Clash-compatible API, and the hosts whose route through it `check` compares. |
+| `CLASH_API`, `CLASH_API_SECRET`, `ROUTE_HOSTS` | Optional: the proxy client's Clash-compatible API, its secret when it wants one, and the hosts whose route through it `check` compares. |
 | `LANGS`, `UI_LANG` | What sites are offered as languages, and the language of the interface. |
 | `FIREFOX_BIN` | Where Firefox is, when the tool does not find it: an executable called `firefox`. |
 
-Variables for one run: `PKS_CONFIG` (another config file), `PKS_LOG` (another log), `PKS_TIMEOUT` (seconds, one request), `PKS_FAST` and `PKS_SLOW` (the guard's periods).
+Variables for one run: `PKS_CONFIG` (another config file — the profiles live next to it and move with it), `PKS_DATA_DIR` (another directory for the profiles), `PKS_LOG` (another log), `PKS_TIMEOUT` (seconds, one request), `PKS_FAST` and `PKS_SLOW` (the guard's periods).
+
+## Removing it
+
+```
+proxy-kill-switch guard uninstall          # the agent, first: launchd would start it again
+proxy-kill-switch browser remove-handler   # when the handler was built
+make uninstall                             # the links; the checkout can go after that
+rm -rf ~/.config/proxy-kill-switch         # the config and the profiles, with what is signed in there
+```
+
+The log stays in `~/Library/Logs/proxy-kill-switch/`.
 
 ## What it does not do
 
@@ -131,13 +157,17 @@ What the profile changes about the browser: [docs/webrtc.md](docs/webrtc.md). Th
 - [InterceptSuite/ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) routes an application's TCP and UDP into a SOCKS5 proxy at the level of the system; [objective-see/LuLu](https://github.com/objective-see/LuLu) is a firewall. Either closes what a guard that polls cannot.
 - [pyllyukko/user.js](https://github.com/pyllyukko/user.js) — a hardened configuration for Firefox. This tool writes the few lines that matter for the exit.
 
+## Questions and reports
+
+Something in the documentation is unclear, or the tool does not do what it says: [open an issue](https://github.com/abdulovia/proxy-kill-switch/issues). A vulnerability is not for an issue: [SECURITY.md](SECURITY.md).
+
 ## Development
 
 ```
 make check     # shellcheck at its strictest, shfmt, the public audit, the tests
 ```
 
-The tests need `bats-core` (`brew install bats-core`), and nothing else: the network is stood in for by doubles. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+The tests need `bats-core` (`brew install bats-core`). Some need `jq` or `python3`, and are skipped without. The network is stood in for by doubles. [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
 ## License
 

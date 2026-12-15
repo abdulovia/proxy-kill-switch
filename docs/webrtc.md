@@ -18,7 +18,7 @@ Verified with Firefox 162, behind a SOCKS5 proxy: `RTCPeerConnection` is defined
 
 WebRTC is not switched off altogether (`media.peerconnection.enabled = false`): a page that needs `RTCPeerConnection` for a call would find none, and a browser without it is itself something a page can tell.
 
-The same three lines are what the guard compares `prefs.js` of a running profile with. A profile whose `user.js` was written with them but whose `prefs.js` lost them, or has them changed, is closed.
+These three lines, and with `PROXY` set the lines of the proxy below, are what the guard compares the `prefs.js` of a running profile with. A profile whose `user.js` was written with them but whose `prefs.js` lost them, or has them changed, is closed. Through a tunnel, with no proxy, only these three count.
 
 ## What else the profile sets
 
