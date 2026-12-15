@@ -84,15 +84,20 @@ pc_field() { # $1 — a field of proxycheck's answer (PC)
   printf '%s\n' "$PC" | tr -d '\n' | grep -o "\"$1\": *\"\{0,1\}[^,}\"]*\"\{0,1\}" | head -n 1 | sed -E 's/^"[^"]*": *"?//; s/"$//; s/ *$//'
 }
 
-holder() { # $1 — a host; keeps a CONNECT tunnel to it open through the proxy for three seconds
-  exec 3<>"/dev/tcp/$PROXY_HOST/$PROXY_PORT" 2>/dev/null || exit 0
-  printf 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' "$1" "$1" >&3
-  sleep 3
+holder() { # $1 — a host: a connection to it, through the proxy, until it is closed. curl opens it the way the proxy's scheme speaks — HTTP's CONNECT, or SOCKS — and with the proxy's credentials, as every other request does
+  if [ -n "$PROXY_USER" ]; then
+    exec curl -s --max-time 3 --config <(proxy_option) -o /dev/null "https://$1/"
+  else
+    exec curl -s --max-time 3 -x "$PROXY_FOR_CURL" -o /dev/null "https://$1/"
+  fi
+}
+shown() { # $1 — a route as the API of the proxy client named it: it as it came, when it may be shown as it came
+  if showable "$1"; then printf '%s' "$1"; else printf 'a route that cannot be shown'; fi
 }
 
-# A CONNECT tunnel is opened through the proxy to every host of ROUTE_HOSTS (a
-# tunnel lives while its process does), the routes of all connections are read
-# from the proxy client's API in one request, and the tunnels are closed. No
+# A connection is opened through the proxy to every host of ROUTE_HOSTS (it
+# lives while its process does), the routes of all connections are read from
+# the proxy client's API in one request, and the connections are closed. No
 # host's route may go direct.
 routed_hosts_check() {
   if ! command -v jq >/dev/null 2>&1; then
@@ -120,7 +125,7 @@ routed_hosts_check() {
     case "$chain" in
       *direct*)
         bad=$((bad + 1))
-        verdict BAD "$h leaves by $chain"
+        verdict BAD "$h leaves by $(shown "$chain")"
         ;;
       "")
         bad=$((bad + 1))
@@ -188,8 +193,10 @@ if line="$(exit4)"; then
     if [ "$ip_b" = "$IP4" ]; then
       IP_CONFIRMED=1
       verdict OK "ipify: the same address"
-    else
+    elif valid_ipv4 "$ip_b"; then
       verdict BAD "ipify: $ip_b — another address, the traffic leaves by more than one path"
+    else
+      verdict BAD "ipify answers with what is not an address — the exit is not confirmed by a second service"
     fi
   else
     verdict UNK "ipify did not answer — the exit address is not confirmed by a second service"
@@ -224,10 +231,10 @@ else
 
   section "DNS"
   RESOLVERS="$(system_resolvers)"
-  if r_ip="$(resolver_ip)" && [ -n "$r_ip" ]; then
+  if r_ip="$(resolver_ip)" && [ -n "$r_ip" ] && is_address "$r_ip"; then
     if is_private_ip "$r_ip"; then
       verdict WARN "name servers see the resolver $r_ip — a private address, its country cannot be told"
-    elif r_loc="$(ip_country "$r_ip")" && [ "${#r_loc}" -eq 2 ]; then
+    elif r_loc="$(ip_country "$r_ip")" && two_letters "$r_loc"; then
       if [ "$r_loc" = "$COUNTRY" ]; then
         verdict OK "name servers see the resolver $r_ip ($r_loc)"
       elif is_anycast_dns "$r_ip"; then
@@ -262,10 +269,16 @@ if [ "$IP_REPUTATION" -eq 1 ]; then
   elif PC="$(fetch any "$REPUTATION_URL/$IP4?vpn=1&risk=1")" && [ "$(pc_field status)" = ok ]; then
     pc_iso="$(pc_field isocode)"
     pc_type="$(pc_field type)"
+    pc_risk="$(pc_field risk)"
+    two_letters "$pc_iso" || pc_iso="another place"
+    showable "$pc_type" || pc_type="not told"
+    case "$pc_risk" in
+      '' | *[!0-9]*) pc_risk="not told" ;;
+    esac
     if [ "$pc_iso" = "$COUNTRY" ]; then
-      verdict OK "proxycheck.io: country $pc_iso, type $pc_type, risk $(pc_field risk)"
+      verdict OK "proxycheck.io: country $pc_iso, type $pc_type, risk $pc_risk"
     else
-      verdict WARN "proxycheck.io: country $pc_iso, not $COUNTRY (another geolocation database); type $pc_type, risk $(pc_field risk)"
+      verdict WARN "proxycheck.io: country $pc_iso, not in $COUNTRY (another geolocation database); type $pc_type, risk $pc_risk"
     fi
     case "$pc_type" in
       Corporate* | Datacenter* | Hosting*) verdict WARN "a hosting address — some services treat such addresses differently" ;;

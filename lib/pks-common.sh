@@ -163,6 +163,28 @@ ipv6_literal() { # $1 — status 0 for what an IPv6 address between brackets is 
   return 0
 }
 
+ipv6_address() { # $1 — status 0 for what an IPv6 address is made of: hex digits and colons, at the least one colon
+  case "$1" in
+    '' | *[!0-9A-Fa-f:.]*) return 1 ;;
+  esac
+  case "$1" in
+    *:*) return 0 ;;
+  esac
+  return 1
+}
+
+is_address() { # $1 — status 0 for an IPv4 or an IPv6 address
+  if valid_ipv4 "$1"; then return 0; fi
+  ipv6_address "$1"
+}
+
+showable() { # $1 — what came over the network: status 0 when it may be shown as it came. Case patterns take no brackets of their own: what is left out here could not be written in it
+  case "$1" in
+    '' | *[!A-Za-z0-9._:,/+-]*) return 1 ;;
+  esac
+  return 0
+}
+
 lang_codes() { # $1 — status 0 for language codes: letters, digits, hyphen, underscore, commas and spaces between them
   case "$1" in
     *[!a-zA-Z0-9,\ _-]*) return 1 ;;
@@ -266,6 +288,7 @@ parse_proxy() { # splits PROXY into PROXY_SCHEME, PROXY_USER, PROXY_HOST and PRO
   PROXY_USER=""
   PROXY_HOST=""
   PROXY_PORT=""
+  PROXY_FOR_CURL=""
   [ -n "$PROXY" ] || return 0
   PROXY_SCHEME="${PROXY%%://*}"
   rest="${PROXY#*://}"
@@ -312,6 +335,9 @@ parse_proxy() { # splits PROXY into PROXY_SCHEME, PROXY_USER, PROXY_HOST and PRO
       *) PROXY_PORT=1080 ;;
     esac
   fi
+  # curl is given socks5 as socks5h: the proxy resolves the names, as the profile
+  # has it. With socks5, curl would ask this computer's own resolver.
+  if [ "$PROXY_SCHEME" = socks5 ]; then PROXY_FOR_CURL="socks5h:${PROXY#*:}"; else PROXY_FOR_CURL="$PROXY"; fi
   return 0
 }
 
@@ -395,13 +421,21 @@ warn_config_mode() { # the config holds the proxy and the pinned addresses: othe
 
 # ---- The network ----
 
+# The credentials of the proxy go to curl by its standard input, as a line of
+# its configuration. A command line is there for everyone who runs ps.
+proxy_option() { # the line of a curl configuration that names the proxy
+  printf 'proxy = "%s"\n' "${PROXY_FOR_CURL//\\/\\\\}"
+}
+
 # --fail: the body of an error status is no answer — an error page must not pass
 # for an address.
 fetch() { # $1 — 4, 6 or any; the rest goes to curl. With PROXY in the config the request goes through it
   local fam="$1"
   shift
-  if [ -n "$PROXY" ]; then
-    curl -s --fail --max-time "$PKS_TIMEOUT" -x "$PROXY" "$@" 2>/dev/null
+  if [ -n "$PROXY_USER" ]; then
+    proxy_option | curl -s --fail --max-time "$PKS_TIMEOUT" --config - "$@" 2>/dev/null
+  elif [ -n "$PROXY" ]; then
+    curl -s --fail --max-time "$PKS_TIMEOUT" -x "$PROXY_FOR_CURL" "$@" 2>/dev/null
   else
     case "$fam" in
       4 | 6) curl "-$fam" -s --fail --max-time "$PKS_TIMEOUT" "$@" 2>/dev/null ;;
@@ -417,7 +451,7 @@ proxy_alive() { # status 0 when the port of the proxy accepts connections
 
 api_connections() { # what the proxy client's API says about the connections it has open
   if [ -n "$CLASH_API_SECRET" ]; then
-    curl -s --max-time 3 -H "Authorization: Bearer $CLASH_API_SECRET" "$CLASH_API/connections" 2>/dev/null
+    printf 'header = "Authorization: Bearer %s"\n' "${CLASH_API_SECRET//\\/\\\\}" | curl -s --max-time 3 --config - "$CLASH_API/connections" 2>/dev/null
   else
     curl -s --max-time 3 "$CLASH_API/connections" 2>/dev/null
   fi
@@ -428,11 +462,22 @@ exit6() { exit_line 6; }
 # Some proxies drop single requests (a client switching transport), so the echo
 # is repeated up to three times: a false "there is no exit" costs more than a
 # lost second.
-exit_line() { # $1 — 4 or 6; prints "<address> <country>" of the exit, by Cloudflare
-  local body attempt
+exit_line() { # $1 — 4 or 6; prints "<address> <country>" of the exit, by Cloudflare. An answer that is not an address and two letters is no answer: what comes over the network is shown only once its shape is known
+  local body attempt ip loc shape
   for attempt in 1 2 3; do
     if body="$(fetch "$1" "$CF_TRACE_URL")" && [ -n "$body" ]; then
-      printf '%s\n' "$body" | awk -F= '$1=="ip"{ip=$2} $1=="loc"{loc=$2} END{ if (ip!="" && loc!="") print ip, loc; else exit 1 }' && return 0
+      ip="$(printf '%s\n' "$body" | awk -F= '$1=="ip"{ip=$2} END{print ip}')"
+      loc="$(printf '%s\n' "$body" | awk -F= '$1=="loc"{loc=$2} END{print loc}')"
+      shape=0
+      if [ "$1" = 4 ]; then
+        if valid_ipv4 "$ip"; then shape=1; fi
+      elif ipv6_address "$ip"; then
+        shape=1
+      fi
+      if [ "$shape" -eq 1 ] && two_letters "$loc"; then
+        printf '%s %s\n' "$ip" "$loc"
+        return 0
+      fi
     fi
     if [ "$attempt" -lt 3 ]; then sleep 1; fi
   done
@@ -538,7 +583,7 @@ profile_main_pids() { # PIDs of the main processes of the protected profile, spa
   printf '%s' "$found" | sed 's/ *$//'
 }
 
-profile_children_pids() { # PIDs of the profile's child processes (plugin-container with the profile path in its arguments)
+profile_children_pids() { # PIDs of the profile's child processes: plugin-container with the profile path in its arguments (Firefox 163 hands it the profile that way; checked on the running processes)
   local pids
   pids="$(firefox_pids plugin-container)"
   [ -n "$pids" ] || return 0
@@ -549,8 +594,15 @@ profile_browser_pids() { # PIDs of all the processes of the protected profile: t
   printf '%s %s' "$(profile_main_pids)" "$(profile_children_pids)" | sed 's/^ *//; s/ *$//'
 }
 
-profile_browser_running() { # status 0 while the main Firefox process of a protected profile runs
+profile_browser_running() { # status 0 while a protected profile runs
   [ -n "$(profile_main_pids)" ]
+}
+
+profile_runs() { # status 0 while the profile of the country of the config runs
+  case " $(running_profile_names | tr '\n' ' ')" in
+    *" $COUNTRY "*) return 0 ;;
+  esac
+  return 1
 }
 
 # The proxy lines of the profile's user.js: the same ones go into the file
@@ -584,21 +636,42 @@ critical_prefs() { # without these the profile connects from this computer's own
   proxy_prefs
 }
 
+running_profile_names() { # the protected profiles that run now — the part after firefox- of each, one a line. A profile is told by its path, in the arguments of a process or among its open files
+  local pids
+  pids="$(firefox_pids firefox)"
+  [ -n "$pids" ] || return 0
+  {
+    ps -o pid=,command= -p "$pids" 2>/dev/null
+    lsof -nP -p "$pids" 2>/dev/null
+  } | awk -v mark="$PROFILE_MARK" '{
+    i = index($0, mark)
+    if (i) { rest = substr($0, i + length(mark)); sub(/[^A-Za-z0-9._-].*$/, "", rest); if (rest != "") print rest } }' | sort -u
+  return 0
+}
+
 # What a running Firefox has written to prefs.js. user.js is not compared: it
 # sets the preferences at start only (and is written anew by every launch), so
-# it says nothing about the running instance.
-prefs_drift() { # status 0 when the prefs.js of a protected profile lacks, or has changed, a critical line
-  local f want name got
-  for f in "$PROFILE_DIR"/firefox-*/prefs.js; do
+# it says nothing about the running instance. Only the profiles that run are
+# read: a backup copy, or the profile of a country no longer used, may hold
+# other lines and is not what the guard protects.
+DRIFT_PROFILES="" # the running protected profiles whose prefs.js lacks, or has changed, a critical line
+prefs_drift() { # status 0 when the prefs.js of a protected profile that runs lacks, or has changed, a critical line; DRIFT_PROFILES then names those profiles
+  local c f want name got
+  DRIFT_PROFILES=""
+  for c in $(running_profile_names); do
+    f="$PROFILE_DIR/firefox-$c/prefs.js"
     [ -f "$f" ] || continue
     while IFS= read -r want; do
       name="${want#user_pref(\"}"
       name="${name%%\",*}"
       got="$(grep -F -- "user_pref(\"$name\"," "$f" | tail -n 1)"
-      if [ "$got" != "$want" ]; then return 0; fi
+      if [ "$got" != "$want" ]; then
+        DRIFT_PROFILES="$DRIFT_PROFILES$c "
+        break
+      fi
     done <<<"$(critical_prefs)"
   done
-  return 1
+  [ -n "$DRIFT_PROFILES" ]
 }
 
 # ---- macOS ----

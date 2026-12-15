@@ -23,7 +23,21 @@ stub_start() { # makes the doubles and puts them first on the PATH
   cat >"$STUB_DIR/bin/curl" <<'EOF'
 #!/bin/bash
 # Answers from $STUB_DIR/out/<name>, by the last argument: the URL.
-printf '%s\n' "$*" >>"$STUB_DIR/calls"
+# What curl is given by its configuration — a proxy with credentials, the
+# secret of an API — is read where curl reads it, and noted after the arguments.
+config=""
+args=()
+while [ $# -gt 0 ]; do
+  if [ "$1" = --config ]; then
+    if [ "$2" = - ]; then config="$(cat)"; else config="$(cat "$2")"; fi
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+printf '%s\n' "${args[*]}${config:+ config:$(printf '%s' "$config" | tr '\n' ' ')}" >>"$STUB_DIR/calls"
+set -- ${args[@]+"${args[@]}"}
 eval "url=\${$#}"
 name=other
 case "$url" in
@@ -150,8 +164,9 @@ every_public_call_goes_through_the_proxy() { # status 1 when a request to a publ
       *) continue ;;
     esac
     seen=$((seen + 1))
+    # Either on the command line, or — with credentials — in the configuration curl reads.
     case "$line" in
-      *" -x socks5://"*) ;;
+      *" -x socks5h://"* | *'proxy = "socks5h://'*) ;;
       *)
         echo "without the proxy: $line"; return 1
         ;;

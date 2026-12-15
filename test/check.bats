@@ -341,3 +341,86 @@ pinned_config() { # a config with a comment and a pin that no longer holds
   [ "$status" -eq 1 ]
   [[ "$output" == *"FAIL  the API at http://127.0.0.1:9090 did not answer"* ]]
 }
+
+@test "the credentials of the proxy are on no command line: curl gets them by its configuration" {
+  standin_start
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"' "PROXY=\"socks5://user:secret@127.0.0.1:$PORT\""
+  allowed
+  run "$CHECK"
+  [ "$status" -eq 0 ]
+  # Every public request names the proxy — in the configuration, never among the arguments.
+  every_public_call_goes_through_the_proxy
+  if sed 's/ config:.*//' "$STUB_DIR/calls" | grep -q secret; then return 1; fi
+  run grep -c 'config:proxy = "socks5h://user:secret@127.0.0.1:'"$PORT"'"' "$STUB_DIR/calls"
+  [ "$output" -ge 2 ]
+}
+
+@test "the secret of the API is on no command line either" {
+  needs_jq
+  standin_start
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"' "PROXY=\"socks5://127.0.0.1:$PORT\"" "CLASH_API=\"http://127.0.0.1:9090\"" 'CLASH_API_SECRET="s3cr3t"' 'ROUTE_HOSTS="a.example.com"'
+  allowed
+  stub_answer connections '{"connections":[{"metadata":{"host":"a.example.com"},"chains":["proxy"]}]}'
+  run "$CHECK"
+  [ "$status" -eq 0 ]
+  if sed 's/ config:.*//' "$STUB_DIR/calls" | grep -q s3cr3t; then return 1; fi
+  run grep -c 'config:header = "Authorization: Bearer s3cr3t"' "$STUB_DIR/calls"
+  [ "$output" -ge 1 ]
+}
+
+@test "an answer that is not an address is no answer, and is not shown" {
+  standin_start
+  proxy_config
+  stub_answer trace 'ip=not-an-address
+loc=DE'
+  stub_no_wait
+  run "$CHECK"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"?    Cloudflare did not answer"* ]]
+  [[ "$output" != *not-an-address* ]]
+}
+
+@test "the second service answering with what is not an address is a mismatch, and it is not shown" {
+  standin_start
+  proxy_config
+  stub_trace trace 198.51.100.7 DE
+  stub_answer ipify '<script>'
+  run "$CHECK"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  ipify answers with what is not an address"* ]]
+  [[ "$output" != *"<script>"* ]]
+}
+
+@test "what the reputation service says is shown only when its shape is known" {
+  standin_start
+  proxy_config
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"' "PROXY=\"socks5://127.0.0.1:$PORT\"" 'IP_REPUTATION="1"'
+  allowed
+  stub_answer reputation "$(printf '{"198.51.100.7": {"proxy": "no", "risk": "x", "type": "Ho\033[2Jsting", "isocode": "D1", "status": "ok"}}')"
+  run "$CHECK"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARN  proxycheck.io: country another place, not in DE (another geolocation database); type not told, risk not told"* ]]
+  if printf '%s' "$output" | grep -q 'sting'; then return 1; fi
+}
+
+@test "through a tunnel: a resolver that is not an address is not shown" {
+  tunnel_config
+  stub_answer route "interface: utun4"
+  allowed
+  stub_fail trace6
+  stub_answer dig '"not-an-address"'
+  run "$CHECK"
+  [[ "$output" != *not-an-address* ]]
+}
+
+@test "the route check: a route's name that cannot be shown is not shown" {
+  needs_jq
+  standin_start
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"' "PROXY=\"socks5://127.0.0.1:$PORT\"" 'CLASH_API="http://127.0.0.1:9090"' 'ROUTE_HOSTS="a.example.com"'
+  allowed
+  stub_answer connections '{"connections":[{"metadata":{"host":"a.example.com"},"chains":["direct \u001b[2Jx"]}]}'
+  run "$CHECK"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  a.example.com leaves by a route that cannot be shown"* ]]
+  if printf '%s' "$output" | grep -q '2J'; then return 1; fi
+}
