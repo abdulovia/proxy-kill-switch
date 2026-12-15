@@ -191,6 +191,74 @@ EOF
   codesign --verify --deep --strict "$app"
 }
 
+profile_runs_double() { # $1 — a profile that runs, the part after firefox- of its directory: ps says its directory is in the arguments of a Firefox process
+  local dir
+  dir="$(dirname "$(profile)")/firefox-$1"
+  cat >"$STUB_DIR/bin/ps" <<EOF
+#!/bin/bash
+case " \$* " in
+  *" -axo pid=,comm="*) echo "4242 /Applications/Firefox.app/Contents/MacOS/firefox" ;;
+  *" -o pid=,command= -p "*) echo "4242 /Applications/Firefox.app/Contents/MacOS/firefox --profile $dir" ;;
+esac
+EOF
+  printf '#!/bin/bash\nexit 1\n' >"$STUB_DIR/bin/lsof"
+  chmod +x "$STUB_DIR/bin/ps" "$STUB_DIR/bin/lsof"
+}
+
+@test "to the profile that runs, the addresses are forwarded: no second instance" {
+  standin_start
+  browser_config "socks5://127.0.0.1:$PORT"
+  allowed
+  profile_runs_double DE
+  run --separate-stderr "$BROWSER" https://www.example.com/
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "TZ=Europe/Berlin" ]
+  [ "${lines[1]}" = "arg=--profile" ]
+  [ "${lines[2]}" = "arg=$(profile)" ]
+  [ "${lines[3]}" = "arg=https://www.example.com/" ]
+}
+
+@test "a profile of another country that runs does not count: a new instance starts" {
+  standin_start
+  browser_config "socks5://127.0.0.1:$PORT"
+  allowed
+  profile_runs_double FR
+  run --separate-stderr "$BROWSER"
+  [ "$status" -eq 0 ]
+  [ "${lines[1]}" = "arg=--new-instance" ]
+}
+
+@test "the lines of the binding are in prefs.js before the start, whatever was there" {
+  standin_start
+  browser_config "socks5://127.0.0.1:$PORT"
+  allowed
+  mkdir -p "$(profile)"
+  cat >"$(profile)/prefs.js" <<'EOF'
+user_pref("browser.startup.homepage", "about:blank");
+user_pref("network.proxy.type", 0);
+user_pref("network.proxy.socks_port", 1080);
+EOF
+  run "$BROWSER"
+  [ "$status" -eq 0 ]
+  f="$(profile)/prefs.js"
+  grep -qx 'user_pref("browser.startup.homepage", "about:blank");' "$f"
+  grep -qx 'user_pref("network.proxy.type", 1);' "$f"
+  grep -qx "user_pref(\"network.proxy.socks_port\", $PORT);" "$f"
+  if grep -q '1080\|proxy.type", 0' "$f"; then return 1; fi
+  [ "$(grep -c 'network.proxy.socks_port' "$f")" = 1 ]
+  [ "$(ls -A "$(profile)" | tr '\n' ' ')" = "prefs.js user.js " ]
+}
+
+@test "the URL handler can be built before there is a config" {
+  standin_start
+  browser_config "socks5://127.0.0.1:$PORT"
+  printf 'FIREFOX_BIN="%s"\n' "$BATS_TEST_TMPDIR/firefox" >"$PKS_CONFIG"
+  home="$BATS_TEST_TMPDIR/home"
+  run env HOME="$home" PKS_LSREGISTER=/usr/bin/true "$BROWSER" install-handler
+  [ "$status" -eq 0 ]
+  [ -d "$home/Applications/Proxy Kill Switch Browser.app" ]
+}
+
 @test "the usage" {
   run "$BROWSER" --help
   [ "$status" -eq 0 ]

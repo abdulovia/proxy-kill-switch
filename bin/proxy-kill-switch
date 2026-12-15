@@ -5,6 +5,7 @@
 #
 #   proxy-kill-switch check [--country XX] [--quiet] [--pin]   is the exit the one that is allowed
 #   proxy-kill-switch browser [url…]                           Firefox in the protected profile
+#   proxy-kill-switch browser install-handler | remove-handler the browser that leads links into that profile
 #   proxy-kill-switch guard run|status|install|uninstall       the kill switch
 #   proxy-kill-switch version | help
 #
@@ -26,9 +27,10 @@ ROOT="$(cd "$(dirname "$self")/.." && pwd)"
 usage() {
   cat <<EOF
 usage: proxy-kill-switch COMMAND
-  check [--country XX] [--quiet] [--pin]   is the exit the one that is allowed
-  browser [url…]                           Firefox in the protected profile
-  guard run|status|install|uninstall       the kill switch
+  check [--country XX] [--quiet] [--pin]     is the exit the one that is allowed
+  browser [url…]                             Firefox in the protected profile
+  browser install-handler | remove-handler   the browser that leads links into that profile
+  guard run|status|install|uninstall         the kill switch
   version | help
 
 config: $CONFIG — from config.example; docs: $ROOT/docs

@@ -129,7 +129,9 @@ handler_plist() { # $1 — the handler, $2 — the icon of Firefox, when there i
 # such a sign-in, and hands every link to the protected profile.
 install_handler() {
   local app="$HOME/Applications/$HANDLER_NAME.app" launcher src icon err
-  load_config "" || die 2 "$CONFIG_ERROR"
+  # The handler needs no config: it may be built before there is one. When there
+  # is, it is read for FIREFOX_BIN.
+  load_config "" || true
   FF_BIN="$(firefox_bin)" || die 2 "Firefox was not found — set FIREFOX_BIN in $CONFIG to its executable"
   launcher="$(installed_command | sed 's/\\/\\\\/g; s/"/\\"/g')"
   # osacompile writes into the directory; it does not make it.
@@ -192,6 +194,29 @@ EOF
   echo "Put the old browser back afterwards."
 }
 
+# What Firefox has written to prefs.js may still hold the lines of an earlier
+# proxy. user.js sets them anew at the start, but the guard reads the file from
+# the profile's first moment on, and would take the old lines for a change made
+# behind its back. So the lines go into prefs.js here, as user.js has them,
+# while nothing runs on the profile.
+align_prefs() { # $1 — the profile directory
+  local f="$1/prefs.js" names tmp
+  [ -f "$f" ] || return 0
+  names="$(mktemp "$1/.prefs-names.XXXXXX")" || die 2 "could not write into $1"
+  tmp="$(mktemp "$1/.prefs.js.XXXXXX")" || {
+    rm -f "$names"
+    die 2 "could not write into $1"
+  }
+  critical_prefs | sed -E 's/^user_pref\("([^"]+)".*/user_pref("\1",/' >"$names"
+  grep -v -F -f "$names" "$f" >"$tmp"
+  critical_prefs >>"$tmp"
+  rm -f "$names"
+  if ! { chmod 600 "$tmp" && mv -f "$tmp" "$f"; }; then
+    rm -f "$tmp"
+    die 2 "could not update $f"
+  fi
+}
+
 remove_handler() {
   local app="$HOME/Applications/$HANDLER_NAME.app"
   if [ ! -d "$app" ]; then
@@ -246,10 +271,12 @@ fi
 # To a running Firefox, Firefox itself forwards the new addresses — a link from
 # another application opens in the window with the profile's session. A new
 # instance starts with --new-instance: the start cannot be forwarded to a
-# foreign instance instead.
-if profile_browser_running; then
+# foreign instance instead. And first the profile's prefs.js gets the lines of
+# the binding, so that the guard reads the right ones from the first moment.
+if profile_runs; then
   set -- --profile "$PROFILE" "$@"
 else
+  align_prefs "$PROFILE"
   set -- --new-instance --profile "$PROFILE" "$@"
 fi
 exec env TZ="$TIMEZONE" "$FF_BIN" "$@"

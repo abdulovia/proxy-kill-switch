@@ -16,6 +16,7 @@ teardown() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"check [--country XX] [--quiet] [--pin]"* ]]
   [[ "$output" == *"browser [url…]"* ]]
+  [[ "$output" == *"browser install-handler | remove-handler"* ]]
   [[ "$output" == *"guard run|status|install|uninstall"* ]]
 }
 
