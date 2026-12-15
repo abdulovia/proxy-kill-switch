@@ -33,12 +33,16 @@ die() { # $1 — exit status, $2 — the message
   exit "$1"
 }
 
-log() { # a line of the log. It goes to stdout: under launchd that is the log file. To a terminal it goes there, and into the file as well
+log() { # a line of the log: to stdout, and into the log file. Except for the agent of launchd, whose stdout is that file: it says so with PKS_AGENT, and the line is written once
   local line
   line="$(date '+%Y-%m-%d %H:%M:%S') $*"
   printf '%s\n' "$line"
-  if [ -t 1 ] && mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null; then
-    printf '%s\n' "$line" >>"$LOG_FILE"
+  if [ -z "${PKS_AGENT:-}" ] && mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null; then
+    # The log names the exit address: it is for this user alone.
+    if [ ! -e "$LOG_FILE" ]; then
+      if : >"$LOG_FILE"; then chmod 600 "$LOG_FILE" 2>/dev/null || true; fi
+    fi
+    printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null
   fi
   return 0
 }

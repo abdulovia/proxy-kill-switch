@@ -96,19 +96,22 @@ probe() { # the expensive measurement: the country of the exit address, by Cloud
 # when there was no measurement before.
 measure() { # $1 — seconds since the last expensive measurement
   local limit="$SLOW" ifaces
+  # The profile comes first, in both modes and whatever the proxy's port says.
+  # What Firefox has written into a profile that runs is compared with the
+  # critical lines: without them the profile connects from this computer's own
+  # address. It is a local check, and it holds while the proxy is down as well:
+  # a profile bound to a proxy the config no longer names has to go, whether or
+  # not the new one is up.
+  if profile_browser_running && prefs_drift; then
+    STATE=leak
+    LEAK_KIND="profile"
+    REASON="the profile's proxy, or its WebRTC proxy-only mode, is switched off"
+    return 0
+  fi
   if [ -n "$PROXY" ]; then
     if ! proxy_alive; then
       STATE=offline
       REASON="the proxy is not reachable"
-      return 0
-    fi
-    # What Firefox has written into the profile is compared with the critical
-    # lines: without them the profile connects from this computer's own address.
-    # Compared only while the profile runs.
-    if profile_browser_running && prefs_drift; then
-      STATE=leak
-      LEAK_KIND="profile"
-      REASON="the profile's proxy, or its WebRTC proxy-only mode, is switched off"
       return 0
     fi
     # The round after a profile leak measures the exit at once, not by the timer.
@@ -158,11 +161,12 @@ kill_group() { # $1 — name of a group of processes, $2 — PIDs, space-separat
 }
 
 enforce() { # what a leak closes: the profile; with a changed profile also its prefs.js
+  local f c
   kill_group "the protected profile" "$(profile_browser_pids)"
   if [ "$LEAK_KIND" = profile ] && [ "$DRY_RUN" -eq 0 ]; then
     # Firefox would read a changed prefs.js at the next start: it is moved aside.
-    local f
-    for f in "$PROFILE_DIR"/firefox-*/prefs.js; do
+    for c in $DRIFT_PROFILES; do
+      f="$PROFILE_DIR/firefox-$c/prefs.js"
       if [ -f "$f" ]; then mv -f "$f" "$f.drift-$(date +%Y%m%d-%H%M%S)"; fi
     done
   fi
@@ -186,8 +190,8 @@ set_via() { # what stands between this computer and the exit
   return 0
 }
 
-config_stamp() { # when the config was last written, and how big it is
-  stat -f '%m %z' "$CONFIG" 2>/dev/null || printf 'gone\n'
+config_stamp() { # what the config holds now; it is read again when that changes. Not its time and size: an edit within the same second, to the same size, would go unseen
+  cksum "$CONFIG" 2>/dev/null || printf 'gone\n'
   return 0
 }
 
@@ -307,6 +311,11 @@ install_agent() {
   local command
   command="$(installed_command | sed 's/&/\&amp;/g; s/</\&lt;/g')"
   mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG_FILE")" || die 1 "could not create $(dirname "$PLIST")"
+  # launchd would make the log readable by everyone, and the log names the exit address.
+  if [ ! -e "$LOG_FILE" ]; then
+    : >"$LOG_FILE"
+    chmod 600 "$LOG_FILE"
+  fi
   launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
   cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -325,6 +334,10 @@ install_agent() {
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
   <key>ProcessType</key><string>Background</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PKS_AGENT</key><string>1</string>
+  </dict>
   <key>StandardOutPath</key><string>$LOG_FILE</string>
   <key>StandardErrorPath</key><string>$LOG_FILE</string>
 </dict>

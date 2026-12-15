@@ -27,16 +27,18 @@ profile_dir() { # where the protected profile of this test lives
   printf '%s\n' "$(dirname "$PKS_CONFIG")/profiles/firefox-DE"
 }
 
-profile_start() { # $1 — prefs.js to give the profile: "clean" matches the config, "drift" has the proxy off
+profile_start() { # $1 — prefs.js to give the profile: "clean" matches the config, "drift" has the proxy off; or the path of a file of the fixtures
   local dir prefs
   dir="$(profile_dir)"
   mkdir -p "$dir"
-  if [ "$1" = clean ]; then
-    prefs="$BATS_TEST_TMPDIR/prefs.js"
-    sed "s/\"network.proxy.socks_port\", 1080/\"network.proxy.socks_port\", $PORT/" "$BATS_TEST_DIRNAME/fixtures/profiles/firefox-DE/prefs.js" >"$prefs"
-  else
-    prefs="$BATS_TEST_DIRNAME/fixtures/proxy-off/firefox-DE/prefs.js"
-  fi
+  case "$1" in
+    clean)
+      prefs="$BATS_TEST_TMPDIR/prefs.js"
+      sed "s/\"network.proxy.socks_port\", 1080/\"network.proxy.socks_port\", $PORT/" "$BATS_TEST_DIRNAME/fixtures/profiles/firefox-DE/prefs.js" >"$prefs"
+      ;;
+    drift) prefs="$BATS_TEST_DIRNAME/fixtures/proxy-off/firefox-DE/prefs.js" ;;
+    *) prefs="$1" ;;
+  esac
   cp "$prefs" "$dir/prefs.js"
   /bin/sleep 600 >/dev/null 2>&1 &
   FAKE_PID=$!
@@ -163,6 +165,48 @@ EOF
   [ -f "$(profile_dir)/prefs.js" ]
 }
 
+@test "the proxy's port closed holds the check of the profile back no more: the config names another proxy, and the profile is closed" {
+  PORT=9
+  proxy_config
+  profile_start drift
+  run "$GUARD" run --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"state: init → leak — the profile's proxy, or its WebRTC proxy-only mode, is switched off"* ]]
+  [[ "$output" == *"closing the protected profile (pid $FAKE_PID)"* ]]
+  wait "$FAKE_PID" 2>/dev/null || true
+  run kill -0 "$FAKE_PID"
+  [ "$status" -ne 0 ]
+  [ ! -e "$(profile_dir)/prefs.js" ]
+  run stub_called www.cloudflare.com
+  [ "$status" -ne 0 ]
+}
+
+@test "through a tunnel: a profile without the WebRTC lines is closed, as it is through a proxy" {
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"'
+  stub_answer route "interface: utun4"
+  allowed
+  profile_start "$BATS_TEST_DIRNAME/fixtures/no-webrtc/firefox-DE/prefs.js"
+  run "$GUARD" run --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"state: init → leak — the profile's proxy, or its WebRTC proxy-only mode, is switched off"* ]]
+  [[ "$output" == *"closing the protected profile (pid $FAKE_PID)"* ]]
+  wait "$FAKE_PID" 2>/dev/null || true
+  [ ! -e "$(profile_dir)/prefs.js" ]
+  ls "$(profile_dir)" | grep -q '^prefs\.js\.drift-'
+}
+
+@test "through a tunnel: the proxy lines are compared with nobody's — a profile with the proxy switched off is left alone" {
+  config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"'
+  stub_answer route "interface: utun4"
+  allowed
+  profile_start drift
+  run "$GUARD" run --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"state: init → ok — exit 198.51.100.7 (DE)"* ]]
+  [[ "$output" != *"closing"* ]]
+  kill -0 "$FAKE_PID"
+}
+
 @test "through a tunnel: the route outside it is a leak" {
   config_write 'COUNTRY="DE"' 'TIMEZONE="Europe/Berlin"'
   stub_answer route "interface: en0"
@@ -259,7 +303,7 @@ EOF
   grep -q "state: offline → ok — exit 198.51.100.7 (DE)" "$BATS_TEST_TMPDIR/out"
 }
 
-@test "a log that grew too large is rotated" {
+@test "a log that grew too large is rotated, and what comes after it starts the file anew" {
   standin_start
   proxy_config
   allowed
@@ -267,6 +311,94 @@ EOF
   dd if=/dev/zero of="$PKS_LOG" bs=1048576 count=2 2>/dev/null
   run "$GUARD" run --once
   [ "$status" -eq 0 ]
-  [ -e "$PKS_LOG.1" ]
-  [ ! -s "$PKS_LOG" ]
+  [ "$(stat -f %z "$PKS_LOG.1")" -gt 1048576 ]
+  [ "$(grep -c 'state: init → ok' "$PKS_LOG")" = 1 ]
+}
+
+@test "the log is kept whatever stdout is, and is for this user alone" {
+  standin_start
+  proxy_config
+  allowed
+  run "$GUARD" run --once
+  [ "$status" -eq 0 ]
+  grep -q "start: country DE" "$PKS_LOG"
+  grep -q "state: init → ok" "$PKS_LOG"
+  [ "$(stat -f %Lp "$PKS_LOG")" = 600 ]
+  # The agent of launchd has the log as its stdout, and says so: the line is written once.
+  PKS_AGENT=1 "$GUARD" run --once >>"$PKS_LOG" 2>&1
+  [ "$(grep -c 'start: country DE' "$PKS_LOG")" = 2 ]
+}
+
+@test "the config is read again when what it holds changes, be it by one letter of the same size" {
+  standin_start
+  proxy_config
+  allowed
+  PKS_FAST=1 "$GUARD" run >"$BATS_TEST_TMPDIR/out" 2>&1 &
+  guard_pid=$!
+  sleep 0.3
+  config_write 'COUNTRY="FR"' 'TIMEZONE="Europe/Berlin"' "PROXY=\"socks5://127.0.0.1:$PORT\""
+  sleep 2
+  kill "$guard_pid" 2>/dev/null
+  wait "$guard_pid" 2>/dev/null || true
+  grep -q "config read again: country FR" "$BATS_TEST_TMPDIR/out"
+}
+
+@test "a backup copy of the profile is not the profile: its preferences are neither read nor moved" {
+  standin_start
+  proxy_config
+  allowed
+  profile_start clean
+  mkdir -p "$(dirname "$(profile_dir)")/firefox-DE.bak"
+  cp "$BATS_TEST_DIRNAME/fixtures/proxy-off/firefox-DE/prefs.js" "$(dirname "$(profile_dir)")/firefox-DE.bak/prefs.js"
+  run "$GUARD" run --once
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"state: init → ok"* ]]
+  [[ "$output" != *"closing"* ]]
+  kill -0 "$FAKE_PID"
+  [ -f "$(dirname "$(profile_dir)")/firefox-DE.bak/prefs.js" ]
+}
+
+launchctl_stub() { # launchctl is stood in for: nothing is loaded or unloaded on this machine
+  printf '#!/bin/bash\necho "$*" >>"$STUB_DIR/launchctl"\nexit 0\n' >"$STUB_DIR/bin/launchctl"
+  chmod +x "$STUB_DIR/bin/launchctl"
+}
+
+@test "guard install writes the agent that runs the installed command, and a log for this user alone" {
+  standin_start
+  proxy_config
+  allowed
+  launchctl_stub
+  home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home"
+  label=io.github.abdulovia.proxy-kill-switch.guard
+  plist="$home/Library/LaunchAgents/$label.plist"
+  run env HOME="$home" "$GUARD" install
+  [ "$status" -eq 0 ]
+  plutil -lint "$plist" >/dev/null
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist")" = "$label" ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist")" = /bin/bash ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$plist")" = "$ROOT/bin/proxy-kill-switch" ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$plist")" = guard ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:3' "$plist")" = run ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist")" = true ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:PKS_AGENT' "$plist")" = 1 ]
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :StandardOutPath' "$plist")" = "$PKS_LOG" ]
+  [ "$(head -n 2 "$STUB_DIR/launchctl")" = "bootout gui/$(id -u)/$label
+bootstrap gui/$(id -u) $plist" ]
+  [ "$(stat -f %Lp "$PKS_LOG")" = 600 ]
+}
+
+@test "guard uninstall unloads the agent and removes it" {
+  standin_start
+  proxy_config
+  allowed
+  launchctl_stub
+  home="$BATS_TEST_TMPDIR/home"
+  mkdir -p "$home/Library/LaunchAgents"
+  label=io.github.abdulovia.proxy-kill-switch.guard
+  touch "$home/Library/LaunchAgents/$label.plist"
+  run env HOME="$home" "$GUARD" uninstall
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_DIR/launchctl")" = "bootout gui/$(id -u)/$label" ]
+  [ ! -e "$home/Library/LaunchAgents/$label.plist" ]
 }
